@@ -1,19 +1,21 @@
 {
-  "name": "react-example",
+  "name": "sitemap-analyzer",
   "private": true,
   "version": "0.0.0",
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
-    "start": "node dist/server.js",
-    "build": "vite build && tsc server.ts --outDir dist --module ESNext --esModuleInterop --skipLibCheck --target ES2022 --moduleResolution node",
-    "preview": "vite preview",
-    "clean": "rm -rf dist",
+    "build": "vite build",
+    "deploy": "npm run build && wrangler deploy",
+    "preview:worker": "npm run build && wrangler dev",
+    "build:node": "vite build && tsc server.ts server/app.ts --outDir dist-node --module ESNext --esModuleInterop --skipLibCheck --target ES2022 --moduleResolution node",
+    "start:node": "NODE_ENV=production node dist-node/server.js",
+    "clean": "rm -rf dist dist-node",
     "lint": "tsc --noEmit"
   },
   "dependencies": {
-    "@firebase/eslint-plugin-security-rules": "^0.0.2",
     "@google/genai": "^3.4.0",
+    "@supabase/supabase-js": "^2.120.0",
     "@tailwindcss/vite": "^4.1.14",
     "@types/d3": "^7.4.3",
     "@vitejs/plugin-react": "^5.0.4",
@@ -21,9 +23,7 @@
     "clsx": "^2.1.1",
     "d3": "^7.9.0",
     "dotenv": "^17.2.3",
-    "eslint": "^10.15.0",
-    "express": "^4.21.2",
-    "firebase": "^13.4.0",
+    "express": "^5.3.0",
     "html2canvas": "^1.4.1",
     "jszip": "^3.10.2",
     "lucide-react": "^0.546.0",
@@ -40,13 +40,15 @@
     "xml2js": "^0.6.2"
   },
   "devDependencies": {
-    "@types/express": "^4.17.21",
+    "@cloudflare/workers-types": "^5.20261208.1",
+    "@types/express": "^5.0.6",
     "@types/node": "^22.14.0",
     "@types/xml2js": "^0.4.14",
     "autoprefixer": "^10.4.21",
     "tailwindcss": "^4.1.14",
     "tsx": "^4.21.0",
     "typescript": "~5.8.2",
-    "vite": "^6.2.0"
+    "vite": "^6.2.0",
+    "wrangler": "^4.172.1"
   }
 }

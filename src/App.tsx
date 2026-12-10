@@ -1,5 +1,4 @@
 import { useState, useCallback, useMemo, useRef, useEffect } from "react";
-import { onAuthStateChanged, User } from "firebase/auth";
 import {
   categorizeUrls,
   discoverSitemaps,
@@ -18,7 +17,8 @@ import {
   subscribeToBacklog,
   updateAnalysisMeta,
 } from "./services/backlogService";
-import { auth, signInWithGoogle, signOutUser } from "./firebase";
+import { auth, onAuthStateChanged, requestSignIn, signOutUser, type AppUser } from "./auth";
+import LoginModal from "./components/LoginModal";
 import { generateStandaloneHtml } from "./utils/exportHtml";
 import { generateXMindBlob } from "./utils/exportXmind";
 import { groupTreeBySitemapType } from "./utils/sitemapGrouping";
@@ -500,8 +500,8 @@ export default function App() {
     totalChunks: 0,
   });
 
-  // Firebase Auth & Back Log state
-  const [user, setUser] = useState<User | null>(null);
+  // Supabase Auth (admin only) & Back Log state
+  const [user, setUser] = useState<AppUser | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [authBusy, setAuthBusy] = useState(false);
   const [backlogOpen, setBacklogOpen] = useState(false);
@@ -681,7 +681,7 @@ export default function App() {
   }, [treeData, discoveredSitemaps.length, isInputMinimized]);
 
   useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, (nextUser) => {
+    const unsubscribe = onAuthStateChanged((nextUser) => {
       setUser(nextUser);
       setAuthReady(true);
       if (!nextUser) {
@@ -696,7 +696,7 @@ export default function App() {
   useEffect(() => {
     if (!authReady || !user) return;
     if (!user.emailVerified) {
-      setBacklogError("Please sign in with a verified Google account to sync your Back Log.");
+      setBacklogError("Please confirm this account's email in Supabase to use the Back Log.");
       return;
     }
 
@@ -711,9 +711,7 @@ export default function App() {
       (err) => {
         setBacklogLoading(false);
         setBacklogError(
-          err.message.includes("Quota exceeded")
-            ? "Firestore daily free quota exceeded. Quota resets tomorrow."
-            : "Could not load Back Log right now. Please try again."
+          err.message || "Could not load Back Log right now. Please try again."
         );
       }
     );
@@ -892,11 +890,7 @@ export default function App() {
       } catch (err: any) {
         const msg = err?.message || "Could not save analysis to Back Log.";
         setBacklogError(
-          msg.includes("Quota exceeded")
-            ? "Firestore daily free quota exceeded. Quota resets tomorrow."
-            : msg.startsWith("{")
-            ? "Permission error while saving to Back Log. Please sign in again."
-            : msg
+          msg
         );
         return null;
       } finally {
@@ -910,10 +904,10 @@ export default function App() {
     setAuthBusy(true);
     setBacklogError(null);
     try {
-      await signInWithGoogle();
+      await requestSignIn();
     } catch (err: any) {
       if (err?.code !== "auth/popup-closed-by-user") {
-        setBacklogError(err?.message || "Google sign-in failed. Please try again.");
+        setBacklogError(err?.message || "Sign-in failed. Please try again.");
       }
     } finally {
       setAuthBusy(false);
@@ -936,14 +930,14 @@ export default function App() {
       setAuthBusy(true);
       setBacklogError(null);
       try {
-        const cred = await signInWithGoogle();
+        const cred = await requestSignIn();
         if (!cred.user?.emailVerified) {
           setBacklogOpen(true);
           return;
         }
       } catch (err: any) {
         if (err?.code !== "auth/popup-closed-by-user") {
-          setBacklogError(err?.message || "Google sign-in failed.");
+          setBacklogError(err?.message || "Sign-in failed.");
           setBacklogOpen(true);
         }
         return;
@@ -3273,6 +3267,7 @@ export default function App() {
 
       <BestPracticesModal open={bestPracticesOpen} onClose={() => setBestPracticesOpen(false)} />
 
+      <LoginModal />
       <BacklogDrawer
         open={backlogOpen}
         onClose={() => setBacklogOpen(false)}

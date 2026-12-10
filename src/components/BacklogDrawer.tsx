@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from "react";
-import { User } from "firebase/auth";
+import type { AppUser } from "../auth";
 import {
   X,
   History,
@@ -28,7 +28,7 @@ import { cn } from "../lib/utils";
 interface BacklogDrawerProps {
   open: boolean;
   onClose: () => void;
-  user: User | null;
+  user: AppUser | null;
   authReady: boolean;
   authBusy: boolean;
   onSignIn: () => void;
@@ -326,7 +326,7 @@ export const BacklogDrawer: React.FC<BacklogDrawerProps> = ({
                   Save &amp; Reopen Sitemap Analyses
                 </h3>
                 <p className="text-sm text-gray-600 leading-relaxed max-w-sm mx-auto">
-                  Sign in with Google to save every sitemap analysis with its date &amp; time in your
+                  Sign in as admin to save every sitemap analysis with its date &amp; time in your
                   private Back Log, sorted newest-first, and reopen past mindmaps instantaneously.
                 </p>
               </div>
@@ -344,7 +344,7 @@ export const BacklogDrawer: React.FC<BacklogDrawerProps> = ({
                 ) : (
                   <>
                     <LogIn className="h-4 w-4" />
-                    Sign in with Google
+                    Sign in
                   </>
                 )}
               </button>

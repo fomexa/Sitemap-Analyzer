@@ -1,17 +1,4 @@
-import {
-  collection,
-  doc,
-  getDoc,
-  limit,
-  onSnapshot,
-  query,
-  serverTimestamp,
-  Timestamp,
-  updateDoc,
-  where,
-  writeBatch,
-} from "firebase/firestore";
-import { auth, db, handleFirestoreError, OperationType } from "../firebase";
+import { auth, supabase } from "../auth";
 import { SitemapUrlMeta } from "./geminiService";
 
 export type SavedViewMode =
@@ -33,7 +20,7 @@ const ALLOWED_VIEW_MODES: ReadonlySet<SavedViewMode> = new Set([
 
 const ID_PATTERN = /^[a-zA-Z0-9_-]+$/;
 
-// Schema constants synchronized verbatim with firebase-blueprint.json
+// Schema constants mirrored by CHECK constraints on public.analyses (Supabase)
 export const BACKLOG_CONSTRAINTS = {
   OWNER_ID_MAX: 128,
   DOMAIN_MAX: 255,
@@ -161,23 +148,10 @@ function estimatePayloadBytes(obj: unknown): number {
   }
 }
 
-function extractTimestampMs(value: unknown, fallbackMs: number): number {
-  if (value instanceof Timestamp) {
-    return value.toMillis();
-  }
-  if (value && typeof value === "object" && typeof (value as any).toMillis === "function") {
-    return (value as any).toMillis();
-  }
-  if (typeof value === "number" && Number.isFinite(value)) {
-    return value;
-  }
-  return fallbackMs;
-}
-
 export async function saveAnalysisToBacklog(input: SaveAnalysisInput): Promise<string> {
   const user = auth.currentUser;
   if (!user || !user.uid || !ID_PATTERN.test(user.uid)) {
-    throw new Error("Please sign in with Google to save analyses to your Back Log.");
+    throw new Error("Please sign in as admin to save analyses to the Back Log.");
   }
 
   const analysisId = generateAnalysisId();
@@ -209,8 +183,8 @@ export async function saveAnalysisToBacklog(input: SaveAnalysisInput): Promise<s
   const sanitizedTree = sanitizeRootTree(input.treeData);
   let sanitizedMetaList = sanitizeUrlMetaList(input.urlMetaMap);
 
-  // Stay safely below Firestore's 1MB per-document limit
-  const MAX_DOC_BYTES = 900_000;
+  // Keep each saved snapshot (one Postgres row, sent as one HTTPS request) at a sane size
+  const MAX_DOC_BYTES = 4_000_000;
   let payloadPreview = {
     ownerId: user.uid,
     analysisId,
@@ -228,176 +202,148 @@ export async function saveAnalysisToBacklog(input: SaveAnalysisInput): Promise<s
   }
   if (estimatePayloadBytes(payloadPreview) > MAX_DOC_BYTES) {
     throw new Error(
-      "This sitemap mindmap is too large (>900KB) to save as a single snapshot. Try saving a smaller subset of sitemaps."
+      "This sitemap mindmap is too large (>4MB) to save as a single snapshot. Try saving a smaller subset of sitemaps."
     );
   }
 
-  const analysisPath = `analyses/${analysisId}`;
-  const analysisRef = doc(db, "analyses", analysisId);
-  const payloadRef = doc(db, "analyses", analysisId, "payload", "data");
 
   try {
-    const batch = writeBatch(db);
-    const nowTs = serverTimestamp();
-
-    batch.set(analysisRef, {
-      ownerId: user.uid,
+    const { error } = await supabase.from("analyses").insert({
+      id: analysisId,
+      owner_id: user.uid,
       domain: safeDomain,
       title: safeTitle,
-      sourceInput: safeSourceInput,
-      sitemapUrls: safeSitemapUrls,
-      urlCount: safeUrlCount,
-      clusterCount: safeClusterCount,
-      viewMode: safeViewMode,
+      source_input: safeSourceInput,
+      sitemap_urls: safeSitemapUrls,
+      url_count: safeUrlCount,
+      cluster_count: safeClusterCount,
+      view_mode: safeViewMode,
       note: safeNote,
-      createdAt: nowTs,
-      updatedAt: nowTs,
+      payload: { treeData: sanitizedTree, urlMetaList: sanitizedMetaList },
     });
-
-    batch.set(payloadRef, {
-      ownerId: user.uid,
-      analysisId,
-      treeData: sanitizedTree,
-      urlMetaList: sanitizedMetaList,
-      createdAt: nowTs,
-      updatedAt: nowTs,
-    });
-
-    await batch.commit();
+    if (error) throw error;
+    notifyBacklogChanged();
     return analysisId;
   } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, analysisPath);
+    throw toBacklogError(error, "save");
   }
 }
 
+// ---- Supabase helpers -------------------------------------------------------
+
+const LIST_COLUMNS =
+  "id, owner_id, domain, title, source_input, sitemap_urls, url_count, cluster_count, view_mode, note, created_at, updated_at";
+
+const changeListeners = new Set<() => void>();
+function notifyBacklogChanged() {
+  changeListeners.forEach((fn) => fn());
+}
+
+function toBacklogError(error: unknown, action: string): Error {
+  const msg = (error as any)?.message || String(error);
+  console.error(`Back Log ${action} failed:`, error);
+  if (/row-level security|permission denied|JWT/i.test(msg)) {
+    return new Error("This account is not allowed to use the Back Log (admin only). Please sign in again.");
+  }
+  return new Error(msg || `Could not ${action} Back Log item.`);
+}
+
+function toRecord(row: any): SavedAnalysisRecord {
+  const createdAtMs = Date.parse(row.created_at) || Date.now();
+  const updatedAtMs = Date.parse(row.updated_at) || createdAtMs;
+  const viewMode: SavedViewMode = ALLOWED_VIEW_MODES.has(row.view_mode) ? row.view_mode : "horizontal-mindmap";
+  return {
+    id: String(row.id),
+    ownerId: String(row.owner_id),
+    domain: String(row.domain || "website"),
+    title: String(row.title || row.domain || "Untitled Analysis"),
+    sourceInput: String(row.source_input || row.domain || ""),
+    sitemapUrls: Array.isArray(row.sitemap_urls) ? row.sitemap_urls.map(String) : [],
+    urlCount: Number(row.url_count || 0),
+    clusterCount: Number(row.cluster_count || 0),
+    viewMode,
+    note: String(row.note || ""),
+    createdAtMs,
+    updatedAtMs,
+  };
+}
+
+/**
+ * Loads the user's Back Log (newest first) and reloads it after every save/update/delete
+ * made from this tab. Returns an unsubscribe function (same contract as before).
+ */
 export function subscribeToBacklog(
   userId: string,
   onUpdate: (items: SavedAnalysisRecord[]) => void,
   onError?: (err: Error) => void
 ): () => void {
-  const path = "analyses";
-  const q = query(collection(db, path), where("ownerId", "==", userId), limit(200));
-
-  return onSnapshot(
-    q,
-    (snapshot) => {
-      const nowFallback = Date.now();
-      const items: SavedAnalysisRecord[] = snapshot.docs.map((docSnap) => {
-        const d = docSnap.data();
-        const createdAtMs = extractTimestampMs(d.createdAt, nowFallback);
-        const updatedAtMs = extractTimestampMs(d.updatedAt, createdAtMs);
-        const viewMode: SavedViewMode = ALLOWED_VIEW_MODES.has(d.viewMode)
-          ? d.viewMode
-          : "horizontal-mindmap";
-
-        return {
-          id: docSnap.id,
-          ownerId: String(d.ownerId || userId),
-          domain: String(d.domain || "website"),
-          title: String(d.title || d.domain || "Untitled Analysis"),
-          sourceInput: String(d.sourceInput || d.domain || ""),
-          sitemapUrls: Array.isArray(d.sitemapUrls) ? d.sitemapUrls.map(String) : [],
-          urlCount: Number(d.urlCount || 0),
-          clusterCount: Number(d.clusterCount || 0),
-          viewMode,
-          note: String(d.note || ""),
-          createdAtMs,
-          updatedAtMs,
-        };
-      });
-
-      // Sort newest first by Date/Time
-      items.sort((a, b) => b.createdAtMs - a.createdAtMs);
-      onUpdate(items);
-    },
-    (error) => {
-      try {
-        handleFirestoreError(error, OperationType.LIST, path);
-      } catch (wrapped) {
-        if (onError) {
-          onError(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
-        }
-      }
+  let active = true;
+  const load = async () => {
+    const { data, error } = await supabase
+      .from("analyses")
+      .select(LIST_COLUMNS)
+      .eq("owner_id", userId)
+      .order("created_at", { ascending: false })
+      .limit(200);
+    if (!active) return;
+    if (error) {
+      onError?.(toBacklogError(error, "load"));
+      return;
     }
-  );
+    onUpdate((data || []).map(toRecord));
+  };
+  changeListeners.add(load);
+  void load();
+  return () => {
+    active = false;
+    changeListeners.delete(load);
+  };
 }
 
 export async function loadAnalysisPayload(analysisId: string): Promise<LoadedAnalysisPayload> {
-  const path = `analyses/${analysisId}/payload/data`;
-  try {
-    const snap = await getDoc(doc(db, "analyses", analysisId, "payload", "data"));
-    if (!snap.exists()) {
-      throw new Error("Saved mindmap payload could not be found.");
-    }
-    const data = snap.data();
-    const urlMetaMap: Record<string, SitemapUrlMeta> = {};
-    if (Array.isArray(data.urlMetaList)) {
-      for (const entry of data.urlMetaList) {
-        if (entry && typeof entry.url === "string" && entry.url) {
-          urlMetaMap[entry.url] = {
-            ...(entry.lastmod ? { lastmod: String(entry.lastmod) } : {}),
-            ...(entry.sourceSitemap ? { sourceSitemap: String(entry.sourceSitemap) } : {}),
-          };
-        }
+  const { data, error } = await supabase.from("analyses").select("payload").eq("id", analysisId).maybeSingle();
+  if (error) throw toBacklogError(error, "open");
+  if (!data?.payload) {
+    throw new Error("Saved mindmap payload could not be found.");
+  }
+  const payload = data.payload as { treeData: any; urlMetaList?: Array<Record<string, string>> };
+  const urlMetaMap: Record<string, SitemapUrlMeta> = {};
+  if (Array.isArray(payload.urlMetaList)) {
+    for (const entry of payload.urlMetaList) {
+      if (entry && typeof entry.url === "string" && entry.url) {
+        urlMetaMap[entry.url] = {
+          ...(entry.lastmod ? { lastmod: String(entry.lastmod) } : {}),
+          ...(entry.sourceSitemap ? { sourceSitemap: String(entry.sourceSitemap) } : {}),
+        };
       }
     }
-    return {
-      treeData: data.treeData,
-      urlMetaMap,
-    };
-  } catch (error) {
-    handleFirestoreError(error, OperationType.GET, path);
   }
+  return { treeData: payload.treeData, urlMetaMap };
 }
 
 export async function updateAnalysisMeta(
   analysisId: string,
   updates: { title: string; note: string }
 ): Promise<void> {
-  const path = `analyses/${analysisId}`;
   const safeTitle = clampString(updates.title, BACKLOG_CONSTRAINTS.TITLE_MAX);
   if (!safeTitle) {
     throw new Error("Title cannot be empty.");
   }
   const safeNote = clampString(updates.note, BACKLOG_CONSTRAINTS.NOTE_MAX, "");
-
-  try {
-    await updateDoc(doc(db, "analyses", analysisId), {
-      title: safeTitle,
-      note: safeNote,
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
-  }
+  const { error } = await supabase.from("analyses").update({ title: safeTitle, note: safeNote }).eq("id", analysisId);
+  if (error) throw toBacklogError(error, "update");
+  notifyBacklogChanged();
 }
 
-export async function updateAnalysisViewMode(
-  analysisId: string,
-  viewMode: SavedViewMode
-): Promise<void> {
-  const path = `analyses/${analysisId}`;
-  const safeViewMode: SavedViewMode = ALLOWED_VIEW_MODES.has(viewMode)
-    ? viewMode
-    : "horizontal-mindmap";
-  try {
-    await updateDoc(doc(db, "analyses", analysisId), {
-      viewMode: safeViewMode,
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
-  }
+export async function updateAnalysisViewMode(analysisId: string, viewMode: SavedViewMode): Promise<void> {
+  const safeViewMode: SavedViewMode = ALLOWED_VIEW_MODES.has(viewMode) ? viewMode : "horizontal-mindmap";
+  const { error } = await supabase.from("analyses").update({ view_mode: safeViewMode }).eq("id", analysisId);
+  if (error) throw toBacklogError(error, "update");
+  notifyBacklogChanged();
 }
 
 export async function deleteAnalysisFromBacklog(analysisId: string): Promise<void> {
-  const path = `analyses/${analysisId}`;
-  try {
-    const batch = writeBatch(db);
-    batch.delete(doc(db, "analyses", analysisId, "payload", "data"));
-    batch.delete(doc(db, "analyses", analysisId));
-    await batch.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, path);
-  }
+  const { error } = await supabase.from("analyses").delete().eq("id", analysisId);
+  if (error) throw toBacklogError(error, "delete");
+  notifyBacklogChanged();
 }
