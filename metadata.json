@@ -1,0 +1,6 @@
+{
+  "name": "Sitemap Classifier - 2D/3D",
+  "description": "An app that takes a sitemap URL, categorizes the pages into topic clusters using AI, and visualizes the structure as a mindmap.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

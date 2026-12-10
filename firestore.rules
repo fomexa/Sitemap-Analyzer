@@ -1,0 +1,182 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net: Default-deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Hardened Global Primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidViewMode(mode) {
+      return mode is string && mode.size() <= 32 && mode in [
+        'horizontal-mindmap',
+        'right-mindmap',
+        'vertical-mindmap',
+        'table',
+        '2d-tree',
+        '3d-tree'
+      ];
+    }
+
+    // Validation Blueprint: SitemapAnalysis (/analyses/{analysisId})
+    function isValidAnalysis(data) {
+      return data.keys().hasAll([
+        'ownerId',
+        'domain',
+        'title',
+        'sourceInput',
+        'sitemapUrls',
+        'urlCount',
+        'clusterCount',
+        'viewMode',
+        'note',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'ownerId',
+        'domain',
+        'title',
+        'sourceInput',
+        'sitemapUrls',
+        'urlCount',
+        'clusterCount',
+        'viewMode',
+        'note',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      isValidId(data.ownerId) &&
+      data.ownerId == request.auth.uid &&
+      data.domain is string && data.domain.size() >= 1 && data.domain.size() <= 255 &&
+      data.title is string && data.title.size() >= 1 && data.title.size() <= 180 &&
+      data.sourceInput is string && data.sourceInput.size() <= 500 &&
+      data.sitemapUrls is list && data.sitemapUrls.size() <= 50 &&
+      (data.sitemapUrls.size() == 0 || (data.sitemapUrls[0] is string && data.sitemapUrls[0].size() <= 500)) &&
+      data.urlCount is int && data.urlCount >= 0 && data.urlCount <= 50000 &&
+      data.clusterCount is int && data.clusterCount >= 0 && data.clusterCount <= 5000 &&
+      isValidViewMode(data.viewMode) &&
+      data.note is string && data.note.size() <= 1000 &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: SitemapAnalysisPayload (/analyses/{analysisId}/payload/{payloadId})
+    function isValidAnalysisPayload(data, analysisId) {
+      return data.keys().hasAll([
+        'ownerId',
+        'analysisId',
+        'treeData',
+        'urlMetaList',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'ownerId',
+        'analysisId',
+        'treeData',
+        'urlMetaList',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      isValidId(data.ownerId) &&
+      data.ownerId == request.auth.uid &&
+      isValidId(data.analysisId) &&
+      data.analysisId == analysisId &&
+      data.treeData is map &&
+      data.treeData.keys().hasAll(['name', 'children']) &&
+      data.treeData.keys().hasOnly(['name', 'children']) &&
+      data.treeData.name is string && data.treeData.name.size() >= 1 && data.treeData.name.size() <= 255 &&
+      data.treeData.children is list && data.treeData.children.size() <= 500 &&
+      (data.treeData.children.size() == 0 || data.treeData.children[0] is map) &&
+      data.urlMetaList is list && data.urlMetaList.size() <= 2500 &&
+      (data.urlMetaList.size() == 0 || data.urlMetaList[0] is map) &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    // Collection: /analyses/{analysisId}
+    match /analyses/{analysisId} {
+      allow get: if isVerifiedUser() &&
+        isValidId(analysisId) &&
+        existing().ownerId == request.auth.uid;
+
+      allow list: if isVerifiedUser() &&
+        existing().ownerId == request.auth.uid;
+
+      allow create: if isVerifiedUser() &&
+        isValidId(analysisId) &&
+        isValidAnalysis(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        existsAfter(/databases/$(database)/documents/analyses/$(analysisId)/payload/data);
+
+      allow update: if isVerifiedUser() &&
+        isValidId(analysisId) &&
+        isValidAnalysis(incoming()) &&
+        existing().ownerId == request.auth.uid &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'note', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['viewMode', 'updatedAt'])
+        );
+
+      allow delete: if isVerifiedUser() &&
+        isValidId(analysisId) &&
+        existing().ownerId == request.auth.uid &&
+        !existsAfter(/databases/$(database)/documents/analyses/$(analysisId)/payload/data);
+
+      // Subcollection: /analyses/{analysisId}/payload/{payloadId}
+      match /payload/{payloadId} {
+        allow get: if isVerifiedUser() &&
+          isValidId(analysisId) &&
+          payloadId == 'data' &&
+          existing().ownerId == request.auth.uid &&
+          exists(/databases/$(database)/documents/analyses/$(analysisId)) &&
+          get(/databases/$(database)/documents/analyses/$(analysisId)).data.ownerId == request.auth.uid;
+
+        allow list: if false;
+
+        allow create: if isVerifiedUser() &&
+          isValidId(analysisId) &&
+          payloadId == 'data' &&
+          isValidAnalysisPayload(incoming(), analysisId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          existsAfter(/databases/$(database)/documents/analyses/$(analysisId)) &&
+          getAfter(/databases/$(database)/documents/analyses/$(analysisId)).data.ownerId == request.auth.uid;
+
+        allow update: if false;
+
+        allow delete: if isVerifiedUser() &&
+          isValidId(analysisId) &&
+          payloadId == 'data' &&
+          existing().ownerId == request.auth.uid &&
+          exists(/databases/$(database)/documents/analyses/$(analysisId)) &&
+          get(/databases/$(database)/documents/analyses/$(analysisId)).data.ownerId == request.auth.uid;
+      }
+    }
+  }
+}
